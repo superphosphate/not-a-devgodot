@@ -57,7 +57,7 @@ for arch in archs:
         os.remove(angle_archive)
     print(f"Downloading ANGLE {angle_filename} ...")
     urllib.request.urlretrieve(
-        f"https://github.com/godotengine/godot-angle-static/releases/download/{angle_version}/{angle_filename}",
+        f"https://gh-proxy.com/https://github.com/godotengine/godot-angle-static/releases/download/{angle_version}/{angle_filename}",
         angle_archive,
     )
     if os.path.exists(angle_folder):
