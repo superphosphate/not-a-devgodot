@@ -48,6 +48,26 @@
     <Error Text="The project or one of its dependencies references GodotSharp packages which is incompatible with the active Godot C# bindings. The active C# bindings is Godot .NET." Condition="$([System.String]::Copy('%(Reference.Identity)').Contains('GodotSharp.dll'))" />
   </Target>
 
+  <!--
+  NativeAOT: preserve the game script types and the GodotSharp glue so the
+  generated `GodotPlugins.Game.Main` entry point and script metadata survive
+  trimming.
+  -->
+  <ItemGroup Condition=" '$(PublishAot)' == 'true' ">
+    <TrimmerRootAssembly Include="$(AssemblyName)" />
+    <TrimmerRootAssembly Include="GodotSharp" Condition=" '$(EnableGodotDotNetPreview)' != 'true' and '$(DisableImplicitGodotSharpReferences)' != 'true' " />
+    <TrimmerRootAssembly Include="Godot" Condition=" '$(EnableGodotDotNetPreview)' == 'true' " />
+  </ItemGroup>
+
+  <!--
+  Marker consumed by the engine (gd_mono.cpp) to know that the exported game is
+  a NativeAOT build. Written into the publish output so the export plugin
+  packages it next to the native library.
+  -->
+  <Target Name="GodotWriteNativeAotMarker" AfterTargets="Publish" Condition=" '$(PublishAot)' == 'true' and '$(GodotTargetPlatform)' == 'windows' ">
+    <WriteLinesToFile File="$([System.IO.Path]::Combine('$(PublishDir)', '.godot_nativeaot'))" Lines="1" Overwrite="true" />
+  </Target>
+
   <!-- iOS-specific build targets -->
   <Import Project="$(MSBuildThisFileDirectory)\iOS.targets" Condition=" '$(GodotTargetPlatform)' == 'ios' " />
 

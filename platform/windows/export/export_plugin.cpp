@@ -545,7 +545,41 @@ Error EditorExportPlatformWindows::_add_data(const Ref<EditorExportPreset> &p_pr
 	return OK;
 }
 
+// Authenticode signatures can only be embedded in PE images. Godot registers
+// every exported shared object for code signing, including non-binary files
+// such as the .NET publish *.json files and the NativeAOT marker, which signtool
+// rejects with "this file format cannot be signed".
+static bool _is_pe_image(const String &p_path) {
+	Ref<FileAccess> f = FileAccess::open(p_path, FileAccess::READ);
+	if (f.is_null()) {
+		return false;
+	}
+
+	uint8_t dos_magic[2];
+	if (f->get_buffer(dos_magic, 2) != 2 || dos_magic[0] != 'M' || dos_magic[1] != 'Z') {
+		return false;
+	}
+
+	f->seek(0x3C);
+	uint32_t pe_offset = f->get_32();
+	if (f->get_error() != OK || pe_offset < 0x40) {
+		return false;
+	}
+
+	uint8_t pe_magic[4];
+	f->seek(pe_offset);
+	if (f->get_buffer(pe_magic, 4) != 4) {
+		return false;
+	}
+
+	return pe_magic[0] == 'P' && pe_magic[1] == 'E' && pe_magic[2] == 0 && pe_magic[3] == 0;
+}
+
 Error EditorExportPlatformWindows::_code_sign(const Ref<EditorExportPreset> &p_preset, const String &p_path) {
+	if (!_is_pe_image(p_path)) {
+		return OK;
+	}
+
 	List<String> args;
 
 #ifdef WINDOWS_ENABLED
@@ -680,7 +714,17 @@ Error EditorExportPlatformWindows::_code_sign(const Ref<EditorExportPreset> &p_p
 
 	String str;
 	Error err = OS::get_singleton()->execute(signtool_path, args, &str, nullptr, true);
-	if (err != OK || str.contains("not found") || str.contains("not recognized")) {
+#ifdef WINDOWS_ENABLED
+	// OS::execute uses CreateProcessW and reports a missing executable through
+	// the error code. Checking the output would mistake signtool's own errors
+	// (e.g. a certificate file that doesn't exist) for a failure to launch.
+	bool launch_failed = err != OK;
+#else
+	// osslsigncode is launched through a shell via popen(), which succeeds even
+	// when the executable is missing, so check the output as well.
+	bool launch_failed = err != OK || str.contains("not found");
+#endif
+	if (launch_failed) {
 #ifdef WINDOWS_ENABLED
 		add_message(EXPORT_MESSAGE_WARNING, TTR("Code Signing"), TTR("Could not start signtool executable. Configure signtool path in the Editor Settings (Export > Windows > signtool), or disable \"Codesign\" in the export preset."));
 #else

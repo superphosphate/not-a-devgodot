@@ -103,6 +103,27 @@
     <_GodotDefineConstants>$(_GodotDefineConstants);$(_GodotPlatformConstants);$(_GodotVersionConstants)</_GodotDefineConstants>
   </PropertyGroup>
 
+  <!--
+  NativeAOT for Windows exports.
+
+  When enabled (GodotNativeAot=true passed by the exporter, or PublishAot=true
+  set by the user), the game assembly is compiled to a self-contained native
+  library instead of shipping IL. Only the ExportRelease configuration is
+  affected, so normal editor builds keep producing a managed assembly.
+
+  The engine detects these exports through the `.godot_nativeaot` marker
+  written by Sdk.targets and loaded by gd_mono.cpp.
+  -->
+  <PropertyGroup Condition=" '$(GodotTargetPlatform)' == 'windows' and '$(Configuration)' == 'ExportRelease' and ('$(GodotNativeAot)' == 'true' or '$(PublishAot)' == 'true') ">
+    <PublishAot>true</PublishAot>
+    <NativeLib Condition=" '$(NativeLib)' == '' ">Shared</NativeLib>
+    <SelfContained Condition=" '$(SelfContained)' == '' ">true</SelfContained>
+    <StripSymbols Condition=" '$(StripSymbols)' == '' ">true</StripSymbols>
+    <DebugType Condition=" '$(DebugType)' == '' ">None</DebugType>
+    <DebugSymbols Condition=" '$(DebugSymbols)' == '' ">false</DebugSymbols>
+    <IlcExportUnmanagedEntrypoints Condition=" '$(IlcExportUnmanagedEntrypoints)' == '' ">true</IlcExportUnmanagedEntrypoints>
+  </PropertyGroup>
+
   <Import Project="$(MSBuildThisFileDirectory)\Android.props" Condition=" '$(GodotTargetPlatform)' == 'android' " />
   <Import Project="$(MSBuildThisFileDirectory)\iOS.props" Condition=" '$(GodotTargetPlatform)' == 'ios' " />
 </Project>

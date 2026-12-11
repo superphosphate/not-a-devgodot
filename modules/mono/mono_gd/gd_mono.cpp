@@ -518,6 +518,20 @@ godot_plugins_initialize_fn try_load_native_aot_library(void *&r_aot_dll_handle)
 	ERR_FAIL_COND_V(err != OK, nullptr);
 	return (godot_plugins_initialize_fn)symbol;
 }
+
+// Marker written by the .NET SDK into the publish output when the game was
+// built with NativeAOT. Such builds have no managed assemblies and no hostfxr,
+// so they must not be loaded through the managed bootstrap path.
+bool _is_native_aot_build() {
+	const String assemblies_dir = GodotSharpDirs::get_api_assemblies_dir();
+	if (FileAccess::exists(assemblies_dir.path_join(".godot_nativeaot"))) {
+		return true;
+	}
+	// Fallback for exports produced without the marker: a NativeAOT publish
+	// contains the native game library but no managed GodotSharp assembly.
+	return !FileAccess::exists(assemblies_dir.path_join("GodotSharp.dll")) &&
+			FileAccess::exists(assemblies_dir.path_join(Path::get_csharp_project_name() + ".dll"));
+}
 #endif
 
 #ifndef TOOLS_ENABLED
@@ -651,30 +665,48 @@ void GDMono::initialize() {
 	}
 #endif
 
-	if (load_hostfxr(hostfxr_dll_handle)) {
-		godot_plugins_initialize = initialize_hostfxr_and_godot_plugins(runtime_initialized);
-		ERR_FAIL_NULL(godot_plugins_initialize);
-	} else {
-#if !defined(TOOLS_ENABLED)
-		if (load_coreclr(coreclr_dll_handle)) {
-			godot_plugins_initialize = initialize_coreclr_and_godot_plugins(runtime_initialized);
+#ifndef TOOLS_ENABLED
+	// NativeAOT exports ship a self-contained native game library and no .NET
+	// runtime. Load it before probing for hostfxr/coreclr, otherwise a system
+	// runtime may be found and used to load the native library as if it were a
+	// managed assembly (which fails).
+	if (_is_native_aot_build()) {
+		void *aot_dll_handle = nullptr;
+		godot_plugins_initialize = try_load_native_aot_library(aot_dll_handle);
+		if (godot_plugins_initialize != nullptr) {
+			runtime_initialized = true;
 		} else {
-			void *dll_handle = nullptr;
-			godot_plugins_initialize = try_load_native_aot_library(dll_handle);
-			if (godot_plugins_initialize != nullptr) {
-				runtime_initialized = true;
-			}
+			ERR_PRINT(".NET: NativeAOT marker found, but the game library could not be loaded.");
 		}
+	}
+#endif
 
-		if (godot_plugins_initialize == nullptr) {
-			ERR_FAIL_MSG(".NET: Failed to load hostfxr");
-		}
+	if (godot_plugins_initialize == nullptr) {
+		if (load_hostfxr(hostfxr_dll_handle)) {
+			godot_plugins_initialize = initialize_hostfxr_and_godot_plugins(runtime_initialized);
+			ERR_FAIL_NULL(godot_plugins_initialize);
+		} else {
+#if !defined(TOOLS_ENABLED)
+			if (load_coreclr(coreclr_dll_handle)) {
+				godot_plugins_initialize = initialize_coreclr_and_godot_plugins(runtime_initialized);
+			} else {
+				void *dll_handle = nullptr;
+				godot_plugins_initialize = try_load_native_aot_library(dll_handle);
+				if (godot_plugins_initialize != nullptr) {
+					runtime_initialized = true;
+				}
+			}
+
+			if (godot_plugins_initialize == nullptr) {
+				ERR_FAIL_MSG(".NET: Failed to load hostfxr");
+			}
 #else
 
-		// Show a message box to the user to make the problem explicit (and explain a potential crash).
-		OS::get_singleton()->alert(TTR("Unable to load .NET runtime, specifically hostfxr.\nAttempting to create/edit a project will lead to a crash.\n\nPlease install the .NET SDK 8.0 or later from https://get.dot.net and restart Godot."), TTR("Failed to load .NET runtime"));
-		ERR_FAIL_MSG(".NET: Failed to load hostfxr");
+			// Show a message box to the user to make the problem explicit (and explain a potential crash).
+			OS::get_singleton()->alert(TTR("Unable to load .NET runtime, specifically hostfxr.\nAttempting to create/edit a project will lead to a crash.\n\nPlease install the .NET SDK 8.0 or later from https://get.dot.net and restart Godot."), TTR("Failed to load .NET runtime"));
+			ERR_FAIL_MSG(".NET: Failed to load hostfxr");
 #endif
+		}
 	}
 
 	int32_t interop_funcs_size = 0;
