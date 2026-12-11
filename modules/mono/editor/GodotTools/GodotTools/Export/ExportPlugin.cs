@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
+using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text;
 using GodotTools.Build;
@@ -82,7 +83,8 @@ namespace GodotTools.Export
                             { "type", (int)Variant.Type.Bool }
                         }
                     },
-                    { "default_value", true }
+                    // Symbols reveal method names and source paths. Never ship them by default.
+                    { "default_value", false }
                 }
             );
             exportOptionList.Add
@@ -99,6 +101,25 @@ namespace GodotTools.Export
                     { "default_value", false }
                 }
             );
+            if (platform.GetOsName().Equals(OS.Platforms.Windows, StringComparison.OrdinalIgnoreCase))
+            {
+                exportOptionList.Add
+                (
+                    new Godot.Collections.Dictionary()
+                    {
+                        {
+                            "option", new Godot.Collections.Dictionary()
+                            {
+                                { "name", "dotnet/native_aot" },
+                                { "type", (int)Variant.Type.Bool }
+                            }
+                        },
+                        // Compile the game to a native library instead of shipping IL.
+                        // This is the only export mode that removes the C# IL entirely.
+                        { "default_value", false }
+                    }
+                );
+            }
             return exportOptionList;
         }
 
@@ -244,6 +265,9 @@ namespace GodotTools.Export
 
             bool embedBuildResults = ((bool)GetOption("dotnet/embed_build_outputs") || platform == OS.Platforms.Android) && platform != OS.Platforms.MacOS;
 
+            // NativeAOT is currently supported for Windows release exports only.
+            bool nativeAot = platform == OS.Platforms.Windows && !isDebug && (bool)GetOption("dotnet/native_aot");
+
             var exportedJars = new HashSet<string>();
 
             foreach (PublishConfig config in targets)
@@ -279,14 +303,62 @@ namespace GodotTools.Export
 
                     outputPaths.Add(publishOutputDir);
 
-                    if (!Directory.Exists(publishOutputDir))
-                        Directory.CreateDirectory(publishOutputDir);
+                    // The publish directory is reused. Remove leftovers so a stale managed
+                    // assembly is never shipped next to a NativeAOT build (or vice versa).
+                    if (config.UseTempDir && System.IO.Directory.Exists(publishOutputDir))
+                        System.IO.Directory.Delete(publishOutputDir, true);
+                    System.IO.Directory.CreateDirectory(publishOutputDir);
 
                     // Execute dotnet publish.
                     if (!BuildManager.PublishProjectBlocking(buildConfig, platform,
-                            runtimeIdentifier, publishOutputDir, includeDebugSymbols))
+                            runtimeIdentifier, publishOutputDir, includeDebugSymbols, nativeAot))
                     {
                         throw new InvalidOperationException("Failed to build project. Check MSBuild panel for details.");
+                    }
+
+                    if (nativeAot)
+                    {
+                        string nativeAotMarker = Path.Combine(publishOutputDir, ".godot_nativeaot");
+                        if (!System.IO.File.Exists(nativeAotMarker))
+                        {
+                            throw new InvalidOperationException(
+                                "NativeAOT publish did not produce the `.godot_nativeaot` marker. " +
+                                "Make sure the project uses the Godot .NET SDK and targets Windows.");
+                        }
+
+                        string nativeAotLibrary = Path.Combine(publishOutputDir,
+                            $"{GodotSharpDirs.ProjectAssemblyName}.dll");
+                        if (!System.IO.File.Exists(nativeAotLibrary))
+                        {
+                            throw new InvalidOperationException(
+                                $"NativeAOT publish did not produce the expected game library '{nativeAotLibrary}'.");
+                        }
+
+                        // Fail closed: never ship IL when the NativeAOT option is enabled.
+                        if (IsManagedAssembly(nativeAotLibrary))
+                        {
+                            throw new InvalidOperationException(
+                                "NativeAOT was requested, but the published game assembly is still managed IL. " +
+                                "Check the publish log and make sure `PublishAot`/`NativeLib` are applied.");
+                        }
+
+                        // The native library statically links the Godot glue. Any managed
+                        // assemblies left in the publish output are stale and must not ship.
+                        foreach (string managedGlue in System.IO.Directory.EnumerateFiles(
+                                     publishOutputDir, "GodotSharp*.dll", SearchOption.TopDirectoryOnly))
+                        {
+                            System.IO.File.Delete(managedGlue);
+                        }
+                    }
+
+                    // Never ship symbols. They expose method names, source paths and line numbers.
+                    if (nativeAot || !includeDebugSymbols)
+                    {
+                        foreach (string pdbFile in System.IO.Directory.EnumerateFiles(
+                                     publishOutputDir, "*.pdb", SearchOption.AllDirectories))
+                        {
+                            System.IO.File.Delete(pdbFile);
+                        }
                     }
 
                     string soExt = ridOS switch
@@ -326,6 +398,20 @@ namespace GodotTools.Export
                         },
                         filterFile: file =>
                         {
+                            if (nativeAot)
+                            {
+                                // Linker artifacts are not needed at runtime and leak symbol names.
+                                string extension = Path.GetExtension(file);
+                                if (extension.Equals(".lib", StringComparison.OrdinalIgnoreCase) ||
+                                    extension.Equals(".exp", StringComparison.OrdinalIgnoreCase) ||
+                                    extension.Equals(".ilk", StringComparison.OrdinalIgnoreCase) ||
+                                    extension.Equals(".obj", StringComparison.OrdinalIgnoreCase) ||
+                                    extension.Equals(".pdb", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return false;
+                                }
+                            }
+
                             if (platform == OS.Platforms.iOS)
                             {
                                 // Exclude the dylib artifact, since it's included separately as an xcframework.
@@ -454,6 +540,21 @@ namespace GodotTools.Export
                 }
 
                 AddAppleEmbeddedPlatformEmbeddedFramework(xcFrameworkPath);
+            }
+        }
+
+        // Returns true if the PE image contains a CLR header, i.e. managed IL.
+        private static bool IsManagedAssembly(string path)
+        {
+            try
+            {
+                using var stream = System.IO.File.OpenRead(path);
+                using var peReader = new PEReader(stream);
+                return peReader.PEHeaders.CorHeader != null;
+            }
+            catch (BadImageFormatException)
+            {
+                return false;
             }
         }
 
