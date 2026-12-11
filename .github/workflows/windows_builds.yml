@@ -25,10 +25,14 @@ jobs:
           - name: Editor (target=editor)
             cache-name: windows-editor
             target: editor
+            # MSVC 14.4x warns about a potential division by zero in
+            # core/math/math_funcs.h (C4723), which `dev_mode=yes` would
+            # otherwise turn into an error.
             scons-flags: >-
               windows_subsystem=console
               vsproj=yes
               vsproj_gen_only=no
+              werror=no
             bin: ./bin/godot.windows.editor.x86_64.exe
             compiler: msvc
 
@@ -44,6 +48,9 @@ jobs:
           - name: Template (target=template_release)
             cache-name: windows-template
             target: template_release
+            # See the Editor entry above (MSVC C4723).
+            scons-flags: >-
+              werror=no
             bin: ./bin/godot.windows.template_release.x86_64.console.exe
             compiler: msvc
 

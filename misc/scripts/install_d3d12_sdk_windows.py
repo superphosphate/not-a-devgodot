@@ -14,6 +14,20 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 
 from misc.utility.color import Ansi, color_print
 
+
+def download(urls, destination):
+    errors = []
+    for url in urls:
+        try:
+            print(f"Downloading {url} ...")
+            urllib.request.urlretrieve(url, destination)
+            return
+        except Exception as e:
+            errors.append(f"{url}: {e}")
+            print(f"Failed to download from {url}: {e}")
+    raise RuntimeError("All download mirrors failed:\n" + "\n".join(errors))
+
+
 parser = argparse.ArgumentParser(description="Install D3D12 dependencies for Windows platforms.")
 parser.add_argument(
     "--mingw_prefix",
@@ -69,9 +83,11 @@ for arch in [
 
     if os.path.isfile(mesa_archive):
         os.remove(mesa_archive)
-    print(f"Downloading Mesa NIR {mesa_filename} ...")
-    urllib.request.urlretrieve(
-        f"https://gh-proxy.com/https://github.com/godotengine/godot-nir-static/releases/download/{mesa_version}/{mesa_filename}",
+    download(
+        [
+            f"https://gh-proxy.com/https://github.com/godotengine/godot-nir-static/releases/download/{mesa_version}/{mesa_filename}",
+            f"https://github.com/godotengine/godot-nir-static/releases/download/{mesa_version}/{mesa_filename}",
+        ],
         mesa_archive,
     )
     if os.path.exists(mesa_folder):
@@ -97,8 +113,13 @@ has_mingw = gendef != "" and dlltool != ""
 color_print(f"{Ansi.BOLD}[2/3] WinPixEventRuntime")
 if os.path.isfile(pix_archive):
     os.remove(pix_archive)
-print(f"Downloading WinPixEventRuntime {pix_version} ...")
-urllib.request.urlretrieve(f"https://www.nuget.org/api/v2/package/WinPixEventRuntime/{pix_version}", pix_archive)
+download(
+    [
+        f"https://repo.huaweicloud.com/artifactory/api/nuget/v3/nuget-remote/winpixeventruntime/{pix_version}/winpixeventruntime.{pix_version}.nupkg",
+        f"https://www.nuget.org/api/v2/package/WinPixEventRuntime/{pix_version}",
+    ],
+    pix_archive,
+)
 if os.path.exists(pix_folder):
     print(f"Removing existing local WinPixEventRuntime installation in {pix_folder} ...")
     shutil.rmtree(pix_folder)
@@ -130,9 +151,12 @@ print(f"WinPixEventRuntime {pix_version} installed successfully.\n")
 color_print(f"{Ansi.BOLD}[3/3] DirectX 12 Agility SDK")
 if os.path.isfile(agility_sdk_archive):
     os.remove(agility_sdk_archive)
-print(f"Downloading DirectX 12 Agility SDK {agility_sdk_version} ...")
-urllib.request.urlretrieve(
-    f"https://mirror.tuna.tsinghua.edu.cn/nuget/api/v2/package/Microsoft.Direct3D.D3D12/{agility_sdk_version}", agility_sdk_archive
+download(
+    [
+        f"https://repo.huaweicloud.com/artifactory/api/nuget/v3/nuget-remote/microsoft.direct3d.d3d12/{agility_sdk_version}/microsoft.direct3d.d3d12.{agility_sdk_version}.nupkg",
+        f"https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/{agility_sdk_version}",
+    ],
+    agility_sdk_archive,
 )
 if os.path.exists(agility_sdk_folder):
     print(f"Removing existing local DirectX 12 Agility SDK installation in {agility_sdk_folder} ...")
