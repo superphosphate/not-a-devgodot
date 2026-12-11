@@ -1,0 +1,254 @@
+# Port the NativeAOT patch to new Godot releases.
+#
+# The patch is generated from the commits on `nativeaot-windows` that sit on
+# top of the tag stored in `.github/nativeaot-base`. Every upstream stable tag
+# (`X.Y-stable` / `X.Y.Z-stable`) newer than that base tag gets a branch named
+# `<tag>-nativeaot-windows-port` with the patch applied via `git am --3way`.
+#
+# If the patch no longer applies cleanly, no branch is pushed and an issue is
+# opened so the conflict can be resolved manually.
+#
+# The upstream release is detected by polling godotengine/godot tags; release
+# events of another repository cannot trigger workflows in this fork.
+#
+# NOTE: GitHub only runs `schedule` workflows from the default branch. Keep a
+# copy of this file on `master` (or run the workflow manually from the
+# `nativeaot-windows` branch) for the automatic polling to work.
+
+name: NativeAOT port
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: "Tags to port, separated by spaces or commas (empty = auto-detect new stable tags)"
+        required: false
+        default: ""
+      force:
+        description: "Recreate port branches that already exist"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: nativeaot-port
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: godotengine/godot
+  PATCH_BRANCH: nativeaot-windows
+  BASE_FILE: .github/nativeaot-base
+  # Safety valve. The patch branch is expected to be a handful of commits on
+  # top of the base tag; if this is exceeded the base file is probably stale.
+  MAX_PATCH_COMMITS: "20"
+
+jobs:
+  port:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout patch branch
+        uses: actions/checkout@v4
+        with:
+          ref: nativeaot-windows
+          # The base tag must be inside this window and the pre-image blobs
+          # are needed by `git am --3way`. Keep > MAX_PATCH_COMMITS + 1.
+          fetch-depth: 30
+          persist-credentials: true
+
+      - name: Prepare git
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || true
+          # The repository may be cloned with any URL; pushes must use the
+          # token-injected HTTPS remote set up by actions/checkout.
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          # Let the client skip objects the fork already has (e.g. when the
+          # fork was synced to a master that contains the new release tag).
+          git config push.negotiate true
+
+      - name: Generate patch
+        id: patch
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "$BASE_FILE" ]; then
+            echo "::error file=${BASE_FILE}::${BASE_FILE} is missing; it must contain the tag the patch branch is based on (e.g. 4.7-stable)."
+            exit 1
+          fi
+          BASE_TAG="$(tr -d '[:space:]' < "$BASE_FILE")"
+          if [ -z "$BASE_TAG" ]; then
+            echo "::error file=${BASE_FILE}::${BASE_FILE} is empty."
+            exit 1
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/${BASE_TAG}^{commit}" >/dev/null; then
+            echo "Fetching base tag ${BASE_TAG} from ${UPSTREAM_REPO}"
+            if ! git fetch --depth=1 upstream "refs/tags/${BASE_TAG}:refs/tags/${BASE_TAG}"; then
+              echo "::error::Could not fetch base tag ${BASE_TAG} from ${UPSTREAM_REPO}."
+              exit 1
+            fi
+          fi
+          BASE_SHA="$(git rev-parse "${BASE_TAG}^{commit}")"
+
+          if ! git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+            echo "::error::${PATCH_BRANCH} does not contain ${BASE_TAG} (${BASE_SHA}) in the fetched history. If the branch was rebased, update ${BASE_FILE}; if it simply has many commits, raise fetch-depth."
+            exit 1
+          fi
+
+          COMMIT_COUNT="$(git rev-list --count "${BASE_SHA}..HEAD")"
+          echo "Patch commits on top of ${BASE_TAG} (${BASE_SHA}): ${COMMIT_COUNT}"
+          if [ "$COMMIT_COUNT" -eq 0 ]; then
+            echo "::error::No commits between ${BASE_TAG} and ${PATCH_BRANCH}."
+            exit 1
+          fi
+          if [ "$COMMIT_COUNT" -gt "$MAX_PATCH_COMMITS" ]; then
+            echo "::error::${PATCH_BRANCH} has ${COMMIT_COUNT} commits on top of ${BASE_TAG}. Update ${BASE_FILE} to the tag the branch is based on (limit: ${MAX_PATCH_COMMITS})."
+            exit 1
+          fi
+
+          PATCH_DIR="$RUNNER_TEMP/nativeaot-patch"
+          rm -rf "$PATCH_DIR"
+          mkdir -p "$PATCH_DIR"
+          git format-patch --binary --full-index --no-signature \
+            -o "$PATCH_DIR" "${BASE_SHA}..HEAD"
+
+          {
+            echo "### NativeAOT patch"
+            echo
+            echo "Base: \`${BASE_TAG}\` (\`${BASE_SHA}\`)"
+            echo
+            echo "Commits:"
+            echo
+            git log --reverse --format='- `%h` %s' "${BASE_SHA}..HEAD"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "base=${BASE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: nativeaot-patch
+          path: ${{ runner.temp }}/nativeaot-patch/*.patch
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Port to new releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_TAG: ${{ steps.patch.outputs.base }}
+          REQUESTED_TAGS: ${{ github.event.inputs.tags }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+
+          PATCH_DIR="$RUNNER_TEMP/nativeaot-patch"
+          shopt -s nullglob
+          PATCHES=("$PATCH_DIR"/*.patch)
+          if [ ${#PATCHES[@]} -eq 0 ]; then
+            echo "::error::No patch files were generated."
+            exit 1
+          fi
+
+          mapfile -t EXISTING < <(
+            git ls-remote --heads origin 'refs/heads/*-nativeaot-windows-port' |
+              sed -E 's#^[0-9a-f]+\s+refs/heads/##'
+          )
+          echo "Existing port branches: ${EXISTING[*]:-none}"
+
+          CANDIDATES=()
+          if [ -n "${REQUESTED_TAGS//[[:space:]]/}" ]; then
+            read -r -a CANDIDATES <<< "$(printf '%s' "$REQUESTED_TAGS" | tr ',' ' ')" || true
+          else
+            BASE_VERSION="${BASE_TAG%-stable}"
+            mapfile -t ALL_TAGS < <(
+              git ls-remote --tags --refs upstream 'refs/tags/*-stable' |
+                sed -E 's#^[0-9a-f]+\s+refs/tags/##' |
+                grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?-stable$' |
+                sort -V
+            )
+            for TAG in "${ALL_TAGS[@]}"; do
+              VERSION="${TAG%-stable}"
+              if [ "$(printf '%s\n%s\n' "$BASE_VERSION" "$VERSION" | sort -V | head -n1)" = "$BASE_VERSION" ]; then
+                CANDIDATES+=("$TAG")
+              fi
+            done
+          fi
+
+          if [ ${#CANDIDATES[@]} -eq 0 ]; then
+            echo "No stable tags to process."
+            exit 0
+          fi
+          echo "Candidate tags: ${CANDIDATES[*]}"
+
+          open_conflict_issue() {
+            local tag="$1"
+            local branch="${tag}-nativeaot-windows-port"
+            local title="NativeAOT port for ${tag} needs manual conflict resolution"
+            if gh issue list --state open --limit 100 --json title --jq '.[].title' | grep -Fxq -- "$title"; then
+              echo "Conflict issue already open for ${tag}"
+              return 0
+            fi
+            gh issue create --title "$title" --body "$(cat <<EOF
+          Automatic porting of the NativeAOT patch onto \`${tag}\` failed because the patch did not apply cleanly.
+
+          - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - Patch artifact: \`nativeaot-patch\` on the run above
+          - Patch branch: \`${PATCH_BRANCH}\`
+          - Base tag: \`${BASE_TAG}\`
+          - Target branch: \`${branch}\` (not created)
+
+          Rebase \`${PATCH_BRANCH}\` onto \`${tag}\` (and update \`${BASE_FILE}\`), then re-run this workflow.
+          EOF
+            )" || echo "::warning::Could not create an issue for ${tag}"
+          }
+
+          PUSHED=0
+          FAILED=0
+          for TAG in "${CANDIDATES[@]}"; do
+            BRANCH="${TAG}-nativeaot-windows-port"
+
+            if printf '%s\n' "${EXISTING[@]:-}" | grep -Fxq -- "$BRANCH" && [ "${FORCE:-false}" != "true" ]; then
+              echo "Skipping ${TAG}: ${BRANCH} already exists"
+              continue
+            fi
+
+            echo "::group::Porting ${TAG} -> ${BRANCH}"
+            if ! git fetch --depth=1 --force upstream "refs/tags/${TAG}:refs/tags/${TAG}"; then
+              echo "::error::Could not fetch tag ${TAG} from ${UPSTREAM_REPO}."
+              FAILED=$((FAILED + 1))
+              echo "::endgroup::"
+              continue
+            fi
+
+            git switch --force-create "$BRANCH" "refs/tags/${TAG}^{commit}"
+
+            if git am --3way "${PATCHES[@]}"; then
+              if [ "${FORCE:-false}" = "true" ]; then
+                git push --force origin "HEAD:refs/heads/${BRANCH}"
+              else
+                git push origin "HEAD:refs/heads/${BRANCH}"
+              fi
+              PUSHED=$((PUSHED + 1))
+              printf '%s\n' "- \`${BRANCH}\` created from \`${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+              echo "Pushed ${BRANCH}"
+            else
+              git am --abort || true
+              FAILED=$((FAILED + 1))
+              open_conflict_issue "$TAG"
+            fi
+            echo "::endgroup::"
+          done
+
+          echo "Pushed ${PUSHED} branch(es), ${FAILED} failure(s)."
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::${FAILED} port(s) failed; see the issues created above."
+            exit 1
+          fi
